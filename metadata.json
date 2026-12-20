@@ -1,0 +1,6 @@
+{
+  "name": "QUANT — Intelligent Book Reader & Audio Library",
+  "description": "Upload books, PDFs, EPUBs, DOCX, and TXT files to extract structured chapters and listen anywhere with natural text-to-speech, background audio playback, synchronized reading, and persistent cloud progress.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
