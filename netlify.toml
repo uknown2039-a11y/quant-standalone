@@ -5,13 +5,12 @@
 [build.environment]
   NODE_VERSION = "22"
 
-# Optional: Proxy all /api/* requests to your hosted QUANT Node.js backend
-# Uncomment and replace the URL below once server.ts is deployed (e.g. Render, Railway, Cloud Run):
-# [[redirects]]
-#   from = "/api/*"
-#   to = "https://YOUR-BACKEND-HOST.example/api/:splat"
-#   status = 200
-#   force = true
+# Proxy all /api/* requests to the hosted QUANT Node.js backend
+[[redirects]]
+  from = "/api/*"
+  to = "https://quant-api-atjz.onrender.com/api/:splat"
+  status = 200
+  force = true
 
 # SPA fallback so client-side views load properly on refresh
 [[redirects]]
