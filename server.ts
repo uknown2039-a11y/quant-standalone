@@ -1049,16 +1049,18 @@ app.get('/api/tts/audio/:paragraphId', async (req: Request, res: Response) => {
       return;
     }
 
-    const [row] = await db
-      .select({
-        id: paragraphs.id,
-        text: paragraphs.text,
-        userId: books.userId,
-      })
-      .from(paragraphs)
-      .innerJoin(books, eq(paragraphs.bookId, books.id))
-      .where(eq(paragraphs.id, paragraphId))
-      .limit(1);
+    const [row] = await withDbRetry(() =>
+      db
+        .select({
+          id: paragraphs.id,
+          text: paragraphs.text,
+          userId: books.userId,
+        })
+        .from(paragraphs)
+        .innerJoin(books, eq(paragraphs.bookId, books.id))
+        .where(eq(paragraphs.id, paragraphId))
+        .limit(1),
+    );
 
     if (!row || row.userId !== verified.userId) {
       res.status(404).json({ error: 'Paragraph not found.' });

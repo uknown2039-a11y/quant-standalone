@@ -16,36 +16,89 @@ interface PdfTextItem {
   hasEOL?: boolean;
 }
 
+function isUnicodeLigature(str: string): boolean {
+  return /[\ufb00-\ufb04]/.test(str);
+}
+
 /**
  * Joins PDF text fragments using real horizontal glyph gaps so split kerning runs
- * (like ["in", "tell", "igent"]) stay whole words instead of "in tell igent".
+ * (like ["in", "tell", "igent"]) and ligature glyphs (like ["ﬁ", "rst"]) stay whole words.
  */
-function joinLinePartsByGap(parts: Array<{ x: number; width: number; height: number; text: string }>): string {
+function joinLinePartsByGap(
+  parts: Array<{ x: number; width: number; height: number; text: string }>,
+): string {
   if (parts.length === 0) return '';
   parts.sort((a, b) => a.x - b.x);
 
   let out = '';
   let prevEndX: number | null = null;
+  let prevEndedWithLigature = false;
+  let prevRawTrimmed = '';
 
   for (const part of parts) {
-    const chunk = part.text;
-    if (!chunk) continue;
+    const rawChunk = part.text;
+    if (!rawChunk) continue;
+
+    const chunk = rawChunk
+      .replace(/\u00ad/g, '')
+      .replace(/\ufb01/g, 'fi')
+      .replace(/\ufb02/g, 'fl')
+      .replace(/\ufb00/g, 'ff')
+      .replace(/\ufb03/g, 'ffi')
+      .replace(/\ufb04/g, 'ffl');
 
     if (prevEndX !== null && out.length > 0) {
       const gap = part.x - prevEndX;
-      const charWidthEst = part.height > 0 ? part.height * 0.42 : 4.6;
+      const h = part.height > 0 ? part.height : 11;
+      const charWidthEst = h * 0.44;
       const alreadySpaced = /\s$/.test(out) || /^\s/.test(chunk);
-      if (!alreadySpaced && gap > charWidthEst * 0.32) {
+
+      // Never insert a space right after a ligature glyph (fixes "fi rst" -> "first", "fl ow" -> "flow")
+      // or inside brackets/before punctuation (fixes "( i)" -> "(i)", "rank ( i)" -> "rank(i)").
+      const afterOpenBracket = /[(\[{]$/.test(out);
+      const beforePunctOrClose = /^[)\]}.,;:!?]/.test(chunk.trimStart());
+      const ligatureJoin = prevEndedWithLigature && /^[a-z]/.test(chunk);
+      const prevWasMathOp = /[=+\-−*/∑∫∏√±≤≥<>]$/.test(prevRawTrimmed);
+      const nextIsMathOp = /^[=+\-−*/∑∫∏√±≤≥<>]/.test(chunk.trimStart());
+
+      if (
+        !alreadySpaced &&
+        !afterOpenBracket &&
+        !beforePunctOrClose &&
+        !ligatureJoin &&
+        gap > charWidthEst * (prevWasMathOp || nextIsMathOp ? 0.28 : 0.48)
+      ) {
         out += ' ';
       }
     }
 
     out += chunk;
-    const widthEst = part.width && part.width > 0 ? part.width : chunk.length * (part.height || 10) * 0.48;
+    // Use generous width estimation for ligature glyphs whose PDF box is often narrower than rendered ink
+    const isLig = isUnicodeLigature(rawChunk);
+    const widthEst = isLig
+      ? Math.max(part.width || 0, chunk.length * (part.height || 10) * 0.46)
+      : part.width && part.width > 0
+        ? part.width
+        : chunk.length * (part.height || 10) * 0.48;
+
     prevEndX = part.x + widthEst;
+    prevEndedWithLigature = /[\ufb00-\ufb04]$/.test(rawChunk);
+    prevRawTrimmed = chunk.trimEnd();
   }
 
   return normalizeWhitespace(out);
+}
+
+function isTinyFormulaFragment(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (/^\(\d+(?:\.\d+)?\)$/.test(t)) return true; // equation numbers like (1.3)
+  if (/^[.,;:]$/.test(t)) return true;
+  return t.length <= 2 && /^[a-zA-Z0-9∑∫∏√±=+\-−/*_^{}()[\]]+$/.test(t);
+}
+
+function containsFormulaSignal(text: string): boolean {
+  return /[=∑∫∏√±≤≥≠≈×÷]/.test(text);
 }
 
 async function runGeminiPdfOcr(buffer: Buffer): Promise<string> {
@@ -63,6 +116,7 @@ async function runGeminiPdfOcr(buffer: Buffer): Promise<string> {
         text:
           'Extract all readable text from this scanned PDF in exact reading order. ' +
           'Rejoin hyphenated words broken across lines, keep every word complete, preserve paragraph breaks with blank lines, ' +
+          'keep mathematical formulas cleanly on one line with their equation number, ' +
           'and keep chapter titles or section headings on their own standalone lines. ' +
           'Do not summarize or add commentary—output only the extracted text.',
       },
@@ -109,7 +163,7 @@ export async function parsePdfFile(
     }
 
     const numPages = pdf.numPages;
-    const allLines: string[] = [];
+    const allPages: string[] = [];
     let totalChars = 0;
 
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
@@ -131,10 +185,13 @@ export async function parsePdfFile(
         const h = Math.abs(item.height || item.transform?.[3] || 11);
         const w = Math.abs(item.width || 0);
 
-        let bucket = lineBuckets.find((b) => Math.abs(b.y - y) < Math.max(3, h * 0.45));
+        let bucket = lineBuckets.find((b) => Math.abs(b.y - y) < Math.max(3.5, Math.max(b.avgHeight, h) * 0.48));
         if (!bucket) {
           bucket = { y, avgHeight: h, parts: [] };
           lineBuckets.push(bucket);
+        } else {
+          // Keep the main body height rather than letting tiny subscripts shrink the bucket height
+          bucket.avgHeight = Math.max(bucket.avgHeight, h);
         }
         bucket.parts.push({ x, width: w, height: h, text: str });
       }
@@ -149,9 +206,24 @@ export async function parsePdfFile(
         const lineText = joinLinePartsByGap(bucket.parts);
         if (!lineText) continue;
 
-        if (prevY !== null && prevY - bucket.y > prevHeight * 1.65) {
+        const prevLine = pageLines.length > 0 ? pageLines[pageLines.length - 1] : '';
+        const isFormulaFrag =
+          isTinyFormulaFragment(lineText) ||
+          (containsFormulaSignal(prevLine) && lineText.length <= 10);
+
+        // Only insert a paragraph break on a genuine large vertical gap AND after a sentence terminator.
+        const verticalGap = prevY !== null ? prevY - bucket.y : 0;
+        const prevEndsSentence = /[.!?]["'”’)\]]*$/.test(prevLine);
+
+        if (
+          prevY !== null &&
+          !isFormulaFrag &&
+          verticalGap > prevHeight * 1.75 &&
+          (prevEndsSentence || verticalGap > prevHeight * 2.8)
+        ) {
           pageLines.push('');
         }
+
         pageLines.push(lineText);
         totalChars += lineText.length;
         prevY = bucket.y;
@@ -159,11 +231,12 @@ export async function parsePdfFile(
       }
 
       if (pageLines.length > 0) {
-        allLines.push(pageLines.join('\n'));
+        allPages.push(pageLines.join('\n'));
       }
     }
 
-    extractedText = allLines.join('\n\n').trim();
+    // Join pages with single newline so sentences split across page breaks continue cleanly
+    extractedText = allPages.join('\n').trim();
     const avgCharsPerPage = numPages > 0 ? totalChars / numPages : totalChars;
 
     if (avgCharsPerPage < 45 && buffer.length <= 20 * 1024 * 1024 && process.env.GEMINI_API_KEY) {

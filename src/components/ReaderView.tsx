@@ -229,6 +229,7 @@ export function ReaderView({
 
   const handleReprocess = async (forceOcr: boolean) => {
     if (!book) return;
+    player.invalidateBookCache(book.id);
     await authFetch(`/api/books/${book.id}/reprocess`, {
       method: 'POST',
       body: JSON.stringify({ forceOcr }),
@@ -242,6 +243,7 @@ export function ReaderView({
     setFormattingAi(true);
     setError(null);
     try {
+      player.invalidateBookCache(book.id);
       const res = await authFetch(`/api/books/${book.id}/format-ai`, {
         method: 'POST',
       });
@@ -524,7 +526,7 @@ export function ReaderView({
                 ))}
               </div>
             ) : (
-              <article className="space-y-4">
+              <article className="space-y-2.5">
                 {paragraphs.map((para) => {
                   const isActiveSpoken =
                     isPlayerOnThisChapter && player.currentParagraphIndex === para.paragraphIndex;
@@ -539,7 +541,7 @@ export function ReaderView({
                         if (el) paraRefs.current.set(para.paragraphIndex, el);
                         else paraRefs.current.delete(para.paragraphIndex);
                       }}
-                      className={`group relative rounded-md px-3.5 py-2.5 -mx-3.5 transition-colors cursor-pointer ${
+                      className={`group relative rounded-md px-3.5 py-2 -mx-3.5 transition-colors cursor-pointer ${
                         isActiveSpoken
                           ? 'bg-[#D90404]/[0.11] dark:bg-[#D90404]/[0.16] ring-1 ring-[#D90404]/35'
                           : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.03]'

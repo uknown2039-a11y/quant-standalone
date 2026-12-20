@@ -29,6 +29,7 @@ interface AudioPlayerContextValue {
     options?: { chapterIndex?: number; paragraphIndex?: number; autoPlay?: boolean; chapters?: ChapterDTO[] },
   ) => Promise<void>;
   refreshActiveBookMetadata: (book: BookDTO, chapters?: ChapterDTO[]) => void;
+  invalidateBookCache: (bookId?: number) => void;
   playParagraph: (chapterIndex: number, paragraphIndex: number) => Promise<void>;
   togglePlayPause: () => void;
   pause: () => void;
@@ -175,21 +176,28 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     [computeProgressPercent],
   );
 
-  const fetchChapterParagraphs = useCallback(async (bookId: number, chIdx: number): Promise<ParagraphDTO[]> => {
-    const key = `${bookId}:${chIdx}`;
-    const cached = chapterCacheRef.current.get(key);
-    if (cached) return cached;
+  const fetchChapterParagraphs = useCallback(
+    async (bookId: number, chIdx: number, forceRefresh = false): Promise<ParagraphDTO[]> => {
+      const key = `${bookId}:${chIdx}`;
+      if (!forceRefresh) {
+        const cached = chapterCacheRef.current.get(key);
+        if (cached) return cached;
+      } else {
+        chapterCacheRef.current.delete(key);
+      }
 
-    const res = await authFetch(`/api/books/${bookId}/chapters/${chIdx}`);
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || 'Could not load chapter text.');
-    }
-    const data = await res.json();
-    const paras: ParagraphDTO[] = data.paragraphs ?? [];
-    chapterCacheRef.current.set(key, paras);
-    return paras;
-  }, []);
+      const res = await authFetch(`/api/books/${bookId}/chapters/${chIdx}`);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Could not load chapter text.');
+      }
+      const data = await res.json();
+      const paras: ParagraphDTO[] = data.paragraphs ?? [];
+      chapterCacheRef.current.set(key, paras);
+      return paras;
+    },
+    [],
+  );
 
   const buildServerAudioUrl = useCallback((para: ParagraphDTO, selectedVoice: string) => {
     return `/api/tts/audio/${para.id}?voice=${encodeURIComponent(selectedVoice)}&t=${encodeURIComponent(para.audioToken)}`;
@@ -221,7 +229,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             const res = await fetch(serverUrl);
             if (!res.ok) {
               const errBody = await res.json().catch(() => ({}));
-              throw new Error(errBody.error || `Audio request failed (${res.status})`);
+              const error = new Error(errBody.error || `Audio request failed (${res.status})`) as Error & {
+                status?: number;
+              };
+              error.status = res.status;
+              throw error;
             }
             const blob = await res.blob();
             if (blob.size < 44) {
@@ -241,6 +253,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             return blobUrl;
           } catch (err) {
             lastErr = err;
+            const status = (err as { status?: number })?.status;
+            // Don't retry permanent client errors (e.g. deleted paragraph ID or invalid token)
+            if (status === 404 || status === 401 || status === 403) {
+              break;
+            }
             if (attempt < 3) {
               await new Promise((r) => setTimeout(r, 700 * attempt));
             }
@@ -381,6 +398,47 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       } catch (err) {
         isTransitioningRef.current = false;
         if (reqId !== playRequestIdRef.current) return;
+
+        // Auto-recover if the cached paragraph ID was replaced (e.g. after AI formatting/reprocessing)
+        const status = (err as { status?: number })?.status;
+        if (status === 404 || (err instanceof Error && /paragraph not found/i.test(err.message))) {
+          try {
+            const chIdx = chapterIndexRef.current;
+            const freshParas = await fetchChapterParagraphs(book.id, chIdx, true);
+            if (reqId !== playRequestIdRef.current) return;
+            if (freshParas.length > 0) {
+              const clampedIdx = Math.max(0, Math.min(paragraphIndexRef.current, freshParas.length - 1));
+              const freshPara = freshParas[clampedIdx];
+              if (freshPara.id !== para.id) {
+                clearBlobCache();
+                setChapterParagraphs(freshParas);
+                paragraphsRef.current = freshParas;
+                setCurrentParagraphIndex(clampedIdx);
+                paragraphIndexRef.current = clampedIdx;
+                const retryUrl = await ensureBlobAudioUrl(freshPara, voiceRef.current);
+                if (reqId !== playRequestIdRef.current) return;
+                audio.src = retryUrl;
+                audio.dataset.currentKey = `${freshPara.id}:${voiceRef.current}`;
+                audio.preload = 'auto';
+                audio.playbackRate = speedRef.current;
+                audio.preservesPitch = true;
+                updateMediaSession();
+                if (shouldPlay) {
+                  await audio.play();
+                  audio.playbackRate = speedRef.current;
+                  setIsPlaying(true);
+                  void prefetchAhead(book, chIdx, clampedIdx, voiceRef.current);
+                }
+                setIsBuffering(false);
+                setPlaybackError(null);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to normal error reporting below
+          }
+        }
+
         setIsBuffering(false);
         if (err instanceof Error && err.name === 'AbortError') return;
         setIsPlaying(false);
@@ -391,7 +449,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         );
       }
     },
-    [ensureBlobAudioUrl, prefetchAhead, updateMediaSession],
+    [clearBlobCache, ensureBlobAudioUrl, fetchChapterParagraphs, prefetchAhead, updateMediaSession],
   );
 
   const loadAndPlayBook = useCallback(
@@ -405,7 +463,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       } = {},
     ) => {
       const isDifferentBook = activeBookRef.current?.id !== book.id;
-      if (isDifferentBook) {
+      const isBookUpdated =
+        !isDifferentBook &&
+        Boolean(activeBookRef.current?.updatedAt && book.updatedAt !== activeBookRef.current.updatedAt);
+      if (isDifferentBook || isBookUpdated) {
         chapterCacheRef.current.clear();
         clearBlobCache();
       }
@@ -470,6 +531,33 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       }
     }
   }, [clearBlobCache]);
+
+  const invalidateBookCache = useCallback(
+    (bookId?: number) => {
+      if (bookId === undefined) {
+        chapterCacheRef.current.clear();
+        clearBlobCache();
+        return;
+      }
+      for (const key of Array.from(chapterCacheRef.current.keys())) {
+        if (key.startsWith(`${bookId}:`)) {
+          chapterCacheRef.current.delete(key);
+        }
+      }
+      if (activeBookRef.current?.id === bookId) {
+        clearBlobCache();
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+        }
+        setIsPlaying(false);
+        setPlaybackError(null);
+      }
+    },
+    [clearBlobCache],
+  );
 
   const playParagraph = useCallback(
     async (chIdx: number, pIdx: number) => {
@@ -930,6 +1018,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         setIsExpanded,
         loadAndPlayBook,
         refreshActiveBookMetadata,
+        invalidateBookCache,
         playParagraph,
         togglePlayPause,
         pause,

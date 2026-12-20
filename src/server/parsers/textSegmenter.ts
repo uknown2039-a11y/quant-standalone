@@ -52,8 +52,23 @@ export function decodeHtmlEntities(input: string): string {
     });
 }
 
-export function normalizeWhitespace(text: string): string {
+/**
+ * Strips null bytes (0x00), invalid control characters, and lone UTF-16 surrogates
+ * that PostgreSQL UTF-8 text columns reject on insert.
+ */
+export function sanitizeForPostgres(text: string): string {
   return text
+    .replace(/\u0000/g, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(
+      /([\uD800-\uDBFF])(?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])([\uDC00-\uDFFF])/g,
+      '',
+    );
+}
+
+export function normalizeWhitespace(text: string): string {
+  return sanitizeForPostgres(text)
     .replace(/\u00ad/g, '') // remove soft hyphens
     .replace(/\ufb01/g, 'fi') // fix PDF ligatures
     .replace(/\ufb02/g, 'fl')
@@ -64,6 +79,27 @@ export function normalizeWhitespace(text: string): string {
     .replace(/\r/g, '\n')
     .replace(/[\t\f\v]+/g, ' ')
     .replace(/ {2,}/g, ' ')
+    // Repair unnecessary spaces inside parentheses/brackets and before punctuation
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\[\s+/g, '[')
+    .replace(/\s+\]/g, ']')
+    .replace(/\s+([.,;:!?])/g, '$1')
+    // Tighten spaces before function/math call parens like "rank (i)" -> "rank(i)"
+    .replace(
+      /\b(rank|sign|log|ln|exp|sin|cos|tan|abs|min|max|var|cov|corr|std|mean|sum|avg|sqrt|pdf|cdf)\s+\(/gi,
+      '$1(',
+    )
+    // Repair common split ligature words from older PDFs (prefixed forms first so "de fi ne" -> "define", not "de fine")
+    .replace(/\b(de|re|con|in|pro|bene|speci|signi|ef|suf|arti|certi|classi|identi|mod|veri|noti|justi|simpli|quali|quanti)\s+(fi)\s*([a-z]{1,})\b/gi, '$1$2$3')
+    .replace(/\b(di|e|o|a|su)\s+(ff)\s*([a-z]{2,})\b/gi, '$1$2$3')
+    .replace(/\b(o|e|su|a)\s+(ffi)\s*([a-z]{2,})\b/gi, '$1$2$3')
+    .replace(/\b(in|re|over|under|work)\s+(fl)\s*([a-z]{2,})\b/gi, '$1$2$3')
+    .replace(
+      /\b(fi)\s+(rst|rstly|nd|nds|nding|ne|ned|nes|nally|nal|nance|nancial|le|les|ll|lled|lm|lter|lters|rm|rms|sh|eld|elds|gure|gures|ve|x|xed|xing|t|ts|tted|tting|re|ght|nely)\b/gi,
+      '$1$2',
+    )
+    .replace(/\b(fl)\s+(ow|ows|owing|at|ag|ex|oor|uctuat\w*|y|ies|uid)\b/gi, '$1$2')
     .trim();
 }
 
@@ -192,6 +228,67 @@ export function extractBlocksFromHtml(html: string): RawBlock[] {
   return blocks;
 }
 
+function endsWithFullStop(text: string): boolean {
+  return /[.!?]["'”’)\]]*$/.test(text.trim());
+}
+
+function isOrphanFragment(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (/^[.,;:!?]+$/.test(t)) return true;
+  if (/^\(\d+(?:\.\d+)?\)$/.test(t)) return true; // e.g. "(1.3)"
+  return t.length <= 2 && /^[a-zA-Z0-9∑∫∏√±=+\-−/*_^{}()[\]]+$/.test(t);
+}
+
+/**
+ * Merges consecutive paragraph blocks so a new line/paragraph only starts after a fullstop
+ * (or at headings/subheadings), eliminating broken formula fragments like lone "n", "s", ".", "(1.3)", "i".
+ */
+function mergeUntilFullStop(blocks: RawBlock[]): RawBlock[] {
+  const merged: RawBlock[] = [];
+
+  for (const block of blocks) {
+    if (block.kind !== 'paragraph') {
+      merged.push(block);
+      continue;
+    }
+
+    const text = normalizeWhitespace(block.text);
+    if (!text) continue;
+
+    const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+    if (prev && prev.kind === 'paragraph') {
+      const orphan = isOrphanFragment(text);
+      const prevUnfinished = !endsWithFullStop(prev.text);
+
+      // Absorb orphan formula/punctuation fragments or unfinished lines (unless block grows too large for TTS)
+      if (orphan || (prevUnfinished && prev.text.length + text.length + 1 <= MAX_PARAGRAPH_CHARS)) {
+        const noSpaceBefore = /^[.,;:!?)\]}]/.test(text);
+        prev.text = normalizeWhitespace(
+          noSpaceBefore ? `${prev.text}${text}` : `${prev.text} ${text}`,
+        );
+        continue;
+      }
+    }
+
+    merged.push({ kind: 'paragraph', text });
+  }
+
+  // Final cleanup pass: ensure chunks split cleanly for TTS and drop stray 1-char punctuation blocks
+  const finalBlocks: RawBlock[] = [];
+  for (const b of merged) {
+    if (b.kind !== 'paragraph') {
+      finalBlocks.push(b);
+      continue;
+    }
+    if (/^[.,;:!?]+$/.test(b.text.trim())) continue;
+    for (const chunk of splitLongTextForTts(b.text)) {
+      finalBlocks.push({ kind: 'paragraph', text: normalizeWhitespace(chunk) });
+    }
+  }
+  return finalBlocks;
+}
+
 export function segmentPlainTextIntoBlocks(rawText: string): RawBlock[] {
   const text = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (!text) return [];
@@ -201,7 +298,7 @@ export function segmentPlainTextIntoBlocks(rawText: string): RawBlock[] {
     .map((p) => p.trim())
     .filter(Boolean);
 
-  const blocks: RawBlock[] = [];
+  const rawBlocks: RawBlock[] = [];
   for (const raw of rawParagraphs) {
     const lines = raw
       .split('\n')
@@ -214,26 +311,22 @@ export function segmentPlainTextIntoBlocks(rawText: string): RawBlock[] {
     }
 
     if (lines.length > 1 && looksLikeChapterHeading(lines[0])) {
-      blocks.push({ kind: 'heading', text: normalizeWhitespace(lines[0]) });
+      rawBlocks.push({ kind: 'heading', text: normalizeWhitespace(lines[0]) });
       const body = dehyphenateLines(lines.slice(1));
-      for (const chunk of splitLongTextForTts(body)) {
-        blocks.push({ kind: 'paragraph', text: chunk });
-      }
+      if (body) rawBlocks.push({ kind: 'paragraph', text: body });
       continue;
     }
 
     const joined = dehyphenateLines(lines);
     if (!joined) continue;
 
-    if (lines.length === 1 && looksLikeChapterHeading(joined)) {
-      blocks.push({ kind: 'heading', text: joined });
+    if (lines.length === 1 && looksLikeChapterHeading(joined) && !isOrphanFragment(joined)) {
+      rawBlocks.push({ kind: 'heading', text: joined });
     } else {
-      for (const chunk of splitLongTextForTts(joined)) {
-        blocks.push({ kind: 'paragraph', text: chunk });
-      }
+      rawBlocks.push({ kind: 'paragraph', text: joined });
     }
   }
-  return blocks;
+  return mergeUntilFullStop(rawBlocks);
 }
 
 export function organizeBlocksIntoChapters(

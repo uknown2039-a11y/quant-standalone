@@ -1,6 +1,6 @@
 import fs from 'fs';
 import { asc, eq } from 'drizzle-orm';
-import { db } from '../../db/index.ts';
+import { db, withDbRetry } from '../../db/index.ts';
 import { books, chapters, paragraphs } from '../../db/schema.ts';
 import { COVERS_DIR, ensureStorageDirs, resolveSafePath, UPLOADS_DIR } from '../storage.ts';
 import { formatChapterBlocksWithAi } from './aiFormatter.ts';
@@ -11,6 +11,7 @@ import {
   countWords,
   estimateDurationSec,
   organizeBlocksIntoChapters,
+  sanitizeForPostgres,
   segmentPlainTextIntoBlocks,
   type ParsedChapter,
   type ParsedDocument,
@@ -29,8 +30,8 @@ function cleanBaseTitle(filename: string): string {
 }
 
 async function persistChaptersAndParagraphs(bookId: number, parsedChapters: ParsedChapter[]) {
-  await db.delete(paragraphs).where(eq(paragraphs.bookId, bookId));
-  await db.delete(chapters).where(eq(chapters.bookId, bookId));
+  await withDbRetry(() => db.delete(paragraphs).where(eq(paragraphs.bookId, bookId)));
+  await withDbRetry(() => db.delete(chapters).where(eq(chapters.bookId, bookId)));
 
   let globalIndex = 0;
   let totalWords = 0;
@@ -38,23 +39,29 @@ async function persistChaptersAndParagraphs(bookId: number, parsedChapters: Pars
 
   for (let cIdx = 0; cIdx < parsedChapters.length; cIdx++) {
     const ch = parsedChapters[cIdx];
-    const chWords = ch.blocks.reduce((sum, b) => sum + countWords(b.text), 0);
+    const cleanBlocks = ch.blocks
+      .map((b) => ({ kind: b.kind, text: sanitizeForPostgres(b.text).trim() }))
+      .filter((b) => b.text.length > 0);
+    const chTitle = sanitizeForPostgres(ch.title || `Chapter ${cIdx + 1}`).trim() || `Chapter ${cIdx + 1}`;
+    const chWords = cleanBlocks.reduce((sum, b) => sum + countWords(b.text), 0);
     const chDuration = estimateDurationSec(chWords);
 
-    const [insertedChapter] = await db
-      .insert(chapters)
-      .values({
-        bookId,
-        chapterIndex: cIdx,
-        title: ch.title || `Chapter ${cIdx + 1}`,
-        wordCount: chWords,
-        paragraphCount: ch.blocks.length,
-        estimatedDurationSec: chDuration,
-      })
-      .returning();
+    const [insertedChapter] = await withDbRetry(() =>
+      db
+        .insert(chapters)
+        .values({
+          bookId,
+          chapterIndex: cIdx,
+          title: chTitle.slice(0, 250),
+          wordCount: chWords,
+          paragraphCount: cleanBlocks.length,
+          estimatedDurationSec: chDuration,
+        })
+        .returning(),
+    );
 
-    if (ch.blocks.length > 0) {
-      const paraValues = ch.blocks.map((block, pIdx) => {
+    if (cleanBlocks.length > 0) {
+      const paraValues = cleanBlocks.map((block, pIdx) => {
         const words = countWords(block.text);
         const row = {
           bookId,
@@ -70,13 +77,14 @@ async function persistChaptersAndParagraphs(bookId: number, parsedChapters: Pars
         return row;
       });
 
-      for (let i = 0; i < paraValues.length; i += 200) {
-        await db.insert(paragraphs).values(paraValues.slice(i, i + 200));
+      for (let i = 0; i < paraValues.length; i += 100) {
+        const batch = paraValues.slice(i, i + 100);
+        await withDbRetry(() => db.insert(paragraphs).values(batch));
       }
     }
 
     totalWords += chWords;
-    totalParagraphs += ch.blocks.length;
+    totalParagraphs += cleanBlocks.length;
   }
 
   return {
@@ -182,18 +190,23 @@ export async function processBookInBackground(
       })
       .where(eq(books.id, bookId));
   } catch (err) {
-    console.error(`Book processing failed for bookId=${bookId}:`, err);
-    const message =
-      err instanceof Error ? err.message : 'Unable to extract text from this document.';
-    await db
-      .update(books)
-      .set({
-        processingStatus: 'failed',
-        processingStage: 'Processing failed',
-        processingError: message.slice(0, 400),
-        updatedAt: new Date(),
-      })
-      .where(eq(books.id, bookId));
+    const causeMsg =
+      err && typeof err === 'object' && 'cause' in err && (err as { cause?: unknown }).cause instanceof Error
+        ? (err as { cause: Error }).cause.message
+        : '';
+    console.error(`Book processing failed for bookId=${bookId}: ${err instanceof Error ? err.message : String(err)}${causeMsg ? ` | cause: ${causeMsg}` : ''}`);
+    const message = causeMsg || (err instanceof Error ? err.message : 'Unable to extract text from this document.');
+    await withDbRetry(() =>
+      db
+        .update(books)
+        .set({
+          processingStatus: 'failed',
+          processingStage: 'Processing failed',
+          processingError: message.slice(0, 400),
+          updatedAt: new Date(),
+        })
+        .where(eq(books.id, bookId)),
+    ).catch(() => {});
   } finally {
     activeJobs.delete(bookId);
   }
